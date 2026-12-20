@@ -5,6 +5,25 @@ let currentSection = 0;
 let lastStats = null;
 const MY_LINKS_KEY = "go-shortener-links";
 
+// Destinations come back from the API and go into innerHTML, so escape them
+// even though the Worker only accepts http and https URLs. Belt and braces
+// costs nothing here.
+const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// The API answers 404 for a link that is not yours, a link made before this
+// browser had a visitor cookie, and a link that does not exist. It will not
+// say which, on purpose, so the message here explains the likely reasons
+// instead of pretending to know.
+function linkProblemMessage(status, data) {
+  if (status === 429) return (data && data.error) || "Too many requests. Try again in a minute.";
+  if (status === 404) return "This browser cannot manage that link. Links belong to the browser that created them, so a link made in another browser, or before you cleared cookies, will still redirect but cannot be paused, deleted, or measured here.";
+  return (data && data.error) || "Something went wrong. Try again.";
+}
+function showLinksError(message) {
+  const box = $("links-error");
+  if (box) box.textContent = message || "";
+}
+
 function readMySlugs() {
   try { return JSON.parse(localStorage.getItem(MY_LINKS_KEY) || "[]"); } catch (e) { return []; }
 }
@@ -26,13 +45,14 @@ async function loadLinks() {
   let links = [];
   if (mySlugs.length) {
     const res = await fetch("/api/links/lookup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ slugs: mySlugs }) });
-    links = (await res.json()).links || [];
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showLinksError(linkProblemMessage(res.status, data)); return; }
+    links = data.links || [];
   }
-  if (search && /^[A-Za-z0-9_-]{3,64}$/.test(search) && !mySlugs.includes(search)) {
-    const res = await fetch("/api/links/lookup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ slugs: [search] }) });
-    const found = (await res.json()).links || [];
-    if (found.length) { saveMyLink({ slug: found[0].slug, url: found[0].url, createdAt: found[0].created_at }); links = links.concat(found); }
-  }
+  // Searching used to look up any slug you typed and adopt it into this
+  // dashboard. That is gone: slugs are public, so knowing one cannot be
+  // enough to manage it. Search now filters your own links and nothing else.
+  // To see where someone else's link goes, add a plus sign to it.
   const now = Date.now();
   const isActive = (l) => !l.paused && (!l.expires_at || l.expires_at > now) && (!l.max_clicks || l.click_count < l.max_clicks);
   $("total-links").textContent = links.length;
@@ -44,15 +64,18 @@ async function loadLinks() {
   if (filter === "expired") links = links.filter((l) => l.expires_at && l.expires_at < Date.now());
   const list = $("links-list");
   if (!links.length) {
-    list.innerHTML = '<p class="muted">No links yet in this browser. Create your first one above. Only links you create here are shown, no login needed.</p>';
+    list.innerHTML = mySlugs.length && !search && filter === "all"
+      ? '<p class="muted">This browser remembers some slugs, but it cannot manage any of them. That usually means the links were created in another browser or before cookies were cleared. They still redirect for everyone. Create a new link above to manage it here.</p>'
+      : '<p class="muted">No links yet in this browser. Create your first one above. Only links you create here are shown, no login needed.</p>';
     return;
   }
   list.innerHTML = links.map((l) => `
     <div class="link-row">
-      <div><a class="short-link" href="${location.origin}/${l.slug}" target="_blank" rel="noreferrer">/${l.slug}</a> <span class="muted">${l.click_count} clicks</span><br>
-      <a href="${l.url}" target="_blank" rel="noreferrer">${l.url}</a></div>
+      <div><a class="short-link" href="${location.origin}/${esc(l.slug)}" target="_blank" rel="noreferrer">/${esc(l.slug)}</a> <span class="muted">${l.click_count} clicks</span><br>
+      <a href="${esc(l.url)}" target="_blank" rel="noreferrer">${esc(l.url)}</a></div>
       <div class="link-actions">
-        <button class="btn" data-copy="${location.origin}/${l.slug}">Copy</button>
+        <button class="btn" data-copy="${location.origin}/${esc(l.slug)}">Copy</button>
+        <button class="btn" data-preview="${location.origin}/${esc(l.slug)}+" title="Copy a link that shows the destination before anyone follows it">Copy preview</button>
         <button class="btn" data-stats="${l.slug}">Analytics</button>
         <button class="btn" data-pause="${l.slug}" data-paused="${l.paused ? 0 : 1}">${l.paused ? "Resume" : "Pause"}</button>
         <button class="btn" data-del="${l.slug}">Delete</button>
@@ -64,16 +87,32 @@ document.addEventListener("click", async (e) => {
   const t = e.target.closest("button");
   if (!t) return;
   if (t.dataset.copy) { await navigator.clipboard.writeText(t.dataset.copy); t.textContent = "Copied"; setTimeout(() => t.textContent = "Copy", 1500); }
+  if (t.dataset.preview) { await navigator.clipboard.writeText(t.dataset.preview); t.textContent = "Copied"; setTimeout(() => t.textContent = "Copy preview", 1500); }
   if (t.dataset.stats) { currentSlug = t.dataset.stats; loadStats(); }
-  if (t.dataset.pause) { await fetch(`/api/links/${t.dataset.pause}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ paused: t.dataset.paused === "1" }) }); loadLinks(); }
-  if (t.dataset.del) { if (confirm("Delete this link?")) { await fetch(`/api/links/${t.dataset.del}`, { method: "DELETE" }); removeMyLink(t.dataset.del); loadLinks(); } }
+  if (t.dataset.pause) {
+    const res = await fetch(`/api/links/${t.dataset.pause}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ paused: t.dataset.paused === "1" }) });
+    if (!res.ok) { showLinksError(linkProblemMessage(res.status, await res.json().catch(() => ({})))); return; }
+    showLinksError("");
+    loadLinks();
+  }
+  if (t.dataset.del && confirm("Delete this link?")) {
+    const res = await fetch(`/api/links/${t.dataset.del}`, { method: "DELETE" });
+    // Only forget the slug locally when the server really deleted it.
+    // Removing it on a 404 would hide a link that is still live.
+    if (!res.ok) { showLinksError(linkProblemMessage(res.status, await res.json().catch(() => ({})))); return; }
+    showLinksError("");
+    removeMyLink(t.dataset.del);
+    loadLinks();
+  }
   if (t.dataset.days) { currentDays = Number(t.dataset.days); document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active")); t.classList.add("active"); loadStats(); }
 });
 
 async function loadStats() {
   if (!currentSlug) return;
   const res = await fetch(`/api/links/${currentSlug}/stats?days=${currentDays}`);
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.link) { showLinksError(linkProblemMessage(res.status, data)); $("analytics").classList.add("hidden"); return; }
+  showLinksError("");
   $("analytics").classList.remove("hidden");
   $("analytics-title").textContent = `Analytics for /${currentSlug} - ${data.link.click_count} clicks`;
   const fmtDate = (ms) => ms ? new Date(ms).toLocaleString() : "no clicks yet";
@@ -124,7 +163,7 @@ $("create-form").addEventListener("submit", async (e) => {
   const payload = { url: $("long-url").value.trim(), slug: $("slug").value.trim() || undefined, expiresAt: $("expires").value || undefined, maxClicks: $("max-clicks").value ? Number($("max-clicks").value) : undefined };
   const res = await fetch("/api/links", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
   const data = await res.json();
-  if (!res.ok) { $("form-error").textContent = data.error || "Could not create the link."; return; }
+  if (!res.ok) { $("form-error").textContent = data.error || (res.status === 429 ? "You are creating links very quickly. Wait a minute and try again." : "Could not create the link."); return; }
   $("result").classList.remove("hidden");
   $("short-url").textContent = data.shortUrl;
   $("result-meta").textContent = data.url;

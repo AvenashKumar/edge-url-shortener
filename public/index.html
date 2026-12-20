@@ -72,7 +72,8 @@
         <button class="btn" id="refresh">Refresh</button>
       </div>
     </div>
-    <p class="muted">Only links created in this browser are listed here. No login, and no one else sees your links.</p>
+    <p class="muted">Only links created in this browser are listed here, and only this browser can pause, delete, or see analytics for them. There is no login, so clearing your cookies means losing the ability to manage them, although the links themselves keep redirecting. Add a plus sign to any short link, like <strong>/my-link+</strong>, to see where it goes before following it.</p>
+    <p id="links-error" class="error" role="alert"></p>
     <div id="links-list" class="links-list"><p class="muted">Loading links...</p></div>
   </section>
 
@@ -85,7 +86,7 @@
   </section>
 </main>
 
-<footer><div class="container"><p>Built by Avenash Kumar. Code on <a href="https://github.com/AvenashKumar/edge-url-shortener">GitHub</a>. Runs on Cloudflare Workers and D1.</p></div></footer>
+<footer><div class="container"><p>Built by Avenash Kumar. Code on <a href="https://github.com/AvenashKumar/edge-url-shortener">GitHub</a>. Runs on Cloudflare Workers and D1. Found a link that should not be here? <a href="https://github.com/AvenashKumar/edge-url-shortener/issues">Report it</a> and it will be removed.</p></div></footer>
 <script src="/app.js"></script>
 </body>
 </html>
