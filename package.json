@@ -14,8 +14,9 @@
     "db:migrate:remote": "wrangler d1 migrations apply edge-url-shortener --remote",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "typecheck": "tsc --noEmit",
-    "test:e2e": "playwright test"
+    "test": "tsc src/index.ts --outDir .test-dist --module ESNext --target ES2022 --moduleResolution Bundler --skipLibCheck --types @cloudflare/workers-types && node --test tests/*.test.mjs",
+    "test:e2e": "playwright test",
+    "typecheck": "tsc --noEmit"
   },
   "type": "module",
   "version": "0.1.0"

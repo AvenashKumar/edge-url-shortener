@@ -9,7 +9,11 @@ async function createLink(ctx: Awaited<ReturnType<typeof api>>, data: Record<str
   return ctx.post(`${baseURL}/api/links`, { data, headers });
 }
 
-async function deleteLink(ctx: Awaited<ReturnType<typeof api>>, slug: string) {
+// Deleting now requires the cookie of the visitor who created the link, so
+// cleanup has to go through the same context that made it. For links created
+// in the UI that means page.request, which shares the browser's cookies; a
+// fresh API context gets a 404 and would leave the link behind.
+async function deleteLink(ctx: { delete: (url: string) => Promise<unknown> }, slug: string) {
   await ctx.delete(`${baseURL}/api/links/${slug}`);
 }
 
@@ -227,15 +231,88 @@ test.describe("Edge URL Shortener", () => {
     await ctx.dispose();
   });
 
-  test("@api stats returns totals without listing any links", async () => {
+  test("@api stats returns only your totals, never the service's", async () => {
     const ctx = await api();
-    const res = await ctx.get(`${baseURL}/api/stats`);
-    expect(res.status()).toBe(200);
-    const data = await res.json();
-    expect(typeof data.totalLinks).toBe("number");
-    expect(typeof data.totalClicks).toBe("number");
+    // No cookie, so no links. This endpoint used to hand out global counts.
+    const anon = await ctx.get(`${baseURL}/api/stats`);
+    expect(anon.status()).toBe(200);
+    expect(await anon.json()).toEqual({ totalLinks: 0, totalClicks: 0, activeLinks: 0 });
+    const slug = uniq("tot");
+    expect((await createLink(ctx, { url: "https://example.com", slug })).status()).toBe(201);
+    const data = await (await ctx.get(`${baseURL}/api/stats`)).json();
+    expect(data.totalLinks).toBe(1);
     expect(data.links).toBeUndefined();
+    await deleteLink(ctx, slug);
     await ctx.dispose();
+  });
+
+  test("@api a second visitor cannot pause, delete, measure, or look up your link", async () => {
+    const mine = await api();
+    const theirs = await api();
+    const slug = uniq("own");
+    expect((await createLink(mine, { url: "https://example.com/private-page", slug })).status()).toBe(201);
+    // The other visitor has a real cookie and a real link of their own, so
+    // this is not just the no-cookie case.
+    const theirSlug = uniq("own");
+    expect((await createLink(theirs, { url: "https://example.org", slug: theirSlug })).status()).toBe(201);
+    await mine.get(`${baseURL}/${slug}`, { maxRedirects: 0 });
+
+    expect((await theirs.patch(`${baseURL}/api/links/${slug}`, { data: { paused: true } })).status()).toBe(404);
+    expect((await theirs.get(`${baseURL}/api/links/${slug}/stats`)).status()).toBe(404);
+    const lookup = await theirs.post(`${baseURL}/api/links/lookup`, { data: { slugs: [slug] } });
+    expect((await lookup.json()).links).toEqual([]);
+    expect((await theirs.delete(`${baseURL}/api/links/${slug}`)).status()).toBe(404);
+
+    // The link is untouched: still redirecting, and its click is still there.
+    const redirect = await theirs.get(`${baseURL}/${slug}`, { maxRedirects: 0 });
+    expect(redirect.status()).toBe(302);
+    expect(redirect.headers()["x-robots-tag"]).toContain("noindex");
+    const stats = await (await mine.get(`${baseURL}/api/links/${slug}/stats`)).json();
+    expect(stats.link.click_count).toBe(2);
+    expect(stats.link.visitor_id).toBeUndefined();
+    await deleteLink(mine, slug);
+    await deleteLink(theirs, theirSlug);
+    await mine.dispose();
+    await theirs.dispose();
+  });
+
+  test("@api concealing and private destinations are refused", async () => {
+    const ctx = await api();
+    // The full table lives in tests/safeguards.test.mjs, where it costs
+    // nothing to run. These are the representative cases worth proving live.
+    const refused = [
+      "http://127.0.0.1/admin",
+      "http://192.168.1.1/",
+      "https://trusted.example@evil.example/login",
+      "https://bit.ly/abc",
+      `${baseURL}/some-link`,
+      "javascript:alert(1)",
+    ];
+    for (const url of refused) {
+      const res = await createLink(ctx, { url, slug: uniq("no") });
+      expect(res.status(), url).toBe(400);
+    }
+    await ctx.dispose();
+  });
+
+  test("@api /:slug+ previews the destination without counting a click", async () => {
+    const ctx = await api();
+    const slug = uniq("peek");
+    expect((await createLink(ctx, { url: "https://example.com/some/long/page", slug })).status()).toBe(201);
+    const stranger = await api();
+    const preview = await stranger.get(`${baseURL}/${slug}+`);
+    expect(preview.status()).toBe(200);
+    expect(preview.headers()["x-robots-tag"]).toContain("noindex");
+    const html = await preview.text();
+    expect(html).toContain("example.com");
+    expect(html).toContain("https://example.com/some/long/page");
+    expect(html).toContain("Continue to");
+    const stats = await (await ctx.get(`${baseURL}/api/links/${slug}/stats`)).json();
+    expect(stats.link.click_count).toBe(0);
+    expect((await stranger.get(`${baseURL}/no-such-slug-xyz+`)).status()).toBe(404);
+    await deleteLink(ctx, slug);
+    await ctx.dispose();
+    await stranger.dispose();
   });
 
   test("homepage loads with create form, links list, and favicon", async ({ page }) => {
@@ -266,7 +343,7 @@ test.describe("Edge URL Shortener", () => {
     await expect(page.locator("#qr")).toBeVisible();
     await expect(page.locator("#links-list")).toContainText(slug);
     const ctx = await api();
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await ctx.dispose();
   });
 
@@ -281,7 +358,7 @@ test.describe("Edge URL Shortener", () => {
     await expect(link).toHaveText(`/${slug}`);
     await expect(link).toHaveAttribute("target", "_blank");
     const ctx = await api();
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await ctx.dispose();
   });
 
@@ -302,7 +379,7 @@ test.describe("Edge URL Shortener", () => {
     await expect(page.locator("#total-links")).toHaveText("1");
     await expect(page.locator("#active-links")).toHaveText("1");
     await expect(page.locator("#total-clicks")).toHaveText("0");
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await deleteLink(ctx, other);
     await ctx.dispose();
   });
@@ -322,7 +399,7 @@ test.describe("Edge URL Shortener", () => {
     await page.waitForTimeout(500);
     await expect(page.locator("#links-list")).toContainText(slug);
     const ctx = await api();
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await ctx.dispose();
   });
 
@@ -337,7 +414,7 @@ test.describe("Edge URL Shortener", () => {
     await page.locator("#create-form button[type='submit']").click();
     await expect(page.locator("#links-list")).toContainText(mine);
     await expect(page.locator("#links-list")).not.toContainText(other);
-    await deleteLink(ctx, mine);
+    await deleteLink(page.request, mine);
     await deleteLink(ctx, other);
     await ctx.dispose();
   });
@@ -362,7 +439,7 @@ test.describe("Edge URL Shortener", () => {
     page.on("dialog", (d) => d.accept());
     await page.locator(`[data-del="${slug}"]`).click();
     await expect(page.locator("#links-list")).not.toContainText(slug);
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await ctx.dispose();
   });
 
@@ -380,7 +457,7 @@ test.describe("Edge URL Shortener", () => {
     await expect(page.locator("#analytics-title")).toContainText("1 clicks");
     await page.locator('[data-days="30"]').click();
     await expect(page.locator('[data-days="30"]')).toHaveClass(/active/);
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await ctx.dispose();
   });
 
@@ -402,7 +479,34 @@ test.describe("Edge URL Shortener", () => {
     await expect(nav.nth(1)).toHaveClass(/active/);
     await expect(page.locator("#analytics-pane")).toContainText("Operating system");
     await expect(page.locator("#analytics-pane")).not.toContainText("Country");
-    await deleteLink(ctx, slug);
+    await deleteLink(page.request, slug);
     await ctx.dispose();
+  });
+
+  test("searching for someone else's slug does not adopt their link", async ({ page }) => {
+    const ctx = await api();
+    const other = uniq("other");
+    expect((await createLink(ctx, { url: "https://example.org/theirs", slug: other })).status()).toBe(201);
+    await page.goto("/");
+    await page.locator("#search").fill(other);
+    await page.waitForTimeout(500);
+    await expect(page.locator("#links-list")).not.toContainText(other);
+    await expect(page.locator("#total-links")).toHaveText("0");
+    await deleteLink(ctx, other);
+    await ctx.dispose();
+  });
+
+  test("the preview page shows where a link goes, and the list offers a preview link", async ({ page }) => {
+    const slug = uniq("ui");
+    await page.goto("/");
+    await page.locator("#long-url").fill("https://example.com/landing");
+    await page.locator("#slug").fill(slug);
+    await page.locator("#create-form button[type='submit']").click();
+    await expect(page.locator(`[data-preview="${baseURL}/${slug}+"]`)).toBeVisible();
+    await page.goto(`/${slug}+`);
+    await expect(page.locator("body")).toContainText("example.com");
+    await expect(page.locator("body")).toContainText("https://example.com/landing");
+    await expect(page.locator(`a[href="/${slug}"]`)).toBeVisible();
+    await deleteLink(page.request, slug);
   });
 });
